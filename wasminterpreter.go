@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"unicode/utf8"
 )
 
 // Sentinel errors for errors.Is checking.
@@ -441,6 +442,16 @@ func (inst *Instance) Call(funcName string, args ...Value) ([]Value, error) {
 		return nil, newError("export_not_found", fmt.Sprintf("export function '%s' not found", funcName))
 	}
 	return inst.callFuncIdx(*exportIdx, args)
+}
+
+// Global returns the value of an exported global.
+func (inst *Instance) Global(name string) (Value, error) {
+	for _, exp := range inst.module.Exports {
+		if exp.Name == name && exp.Kind == byte(ImportKindGlobal) {
+			return inst.globals[exp.Idx], nil
+		}
+	}
+	return Value{}, newError("export_not_found", fmt.Sprintf("export global '%s' not found", name))
 }
 
 func (inst *Instance) evalConstExpr(instrs []Instr, expectedType ValType) (Value, error) {
@@ -1186,6 +1197,12 @@ const (
 	canonicalF64NaNBits uint64 = 0x7ff8000000000000
 )
 
+// copysign32 works on the bits: going through float64 would change the payload of a NaN.
+func copysign32(x, sign float32) float32 {
+	const signBit = 1 << 31
+	return math.Float32frombits(math.Float32bits(x)&^signBit | math.Float32bits(sign)&signBit)
+}
+
 func canonicalF32(v float32) float32 {
 	if math.IsNaN(float64(v)) {
 		return math.Float32frombits(canonicalF32NaNBits)
@@ -1523,7 +1540,7 @@ func executeNumeric(op byte, stack []Value) ([]Value, error) {
 			}
 			return append(stack, F32(float32(math.Max(float64(l), float64(r))))), nil
 		case 0x98: // copysign
-			return append(stack, F32(float32(math.Copysign(float64(l), float64(r))))), nil
+			return append(stack, F32(copysign32(l, r))), nil
 		}
 
 	// f32 comparisons
@@ -1821,6 +1838,9 @@ func (r *reader) readU32() (uint32, error) {
 		if err != nil {
 			return 0, err
 		}
+		if shift == 28 && b&0x70 != 0 {
+			return 0, newError("malformed_section", "integer too large")
+		}
 		res |= uint32(b&0x7F) << shift
 		if (b & 0x80) == 0 {
 			return res, nil
@@ -1839,6 +1859,9 @@ func (r *reader) readI32() (int32, error) {
 		b, err = r.readByte()
 		if err != nil {
 			return 0, err
+		}
+		if high := b & 0x78; shift == 28 && b&0x80 == 0 && high != 0 && high != 0x78 {
+			return 0, newError("malformed_section", "integer too large")
 		}
 		res |= int32(b&0x7F) << shift
 		shift += 7
@@ -1862,6 +1885,9 @@ func (r *reader) readI64() (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		if shift == 63 && b&0x80 == 0 && b != 0 && b != 0x7F {
+			return 0, newError("malformed_section", "integer too large")
+		}
 		res |= int64(b&0x7F) << shift
 		shift += 7
 		if (b & 0x80) == 0 {
@@ -1883,7 +1909,48 @@ func (r *reader) readString() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !utf8.Valid(bytes) {
+		return "", newError("malformed_section", "malformed UTF-8 encoding")
+	}
 	return string(bytes), nil
+}
+
+func (r *reader) readValType() (ValType, error) {
+	b, err := r.readByte()
+	if err != nil {
+		return 0, err
+	}
+	if !isValType(ValType(b)) {
+		return 0, newError("malformed_section", fmt.Sprintf("invalid value type 0x%02x", b))
+	}
+	return ValType(b), nil
+}
+
+func (r *reader) readGlobalType() (GlobalType, error) {
+	vt, err := r.readValType()
+	if err != nil {
+		return GlobalType{}, err
+	}
+	mut, err := r.readByte()
+	if err != nil {
+		return GlobalType{}, err
+	}
+	if mut > 1 {
+		return GlobalType{}, newError("malformed_section", "invalid mutability")
+	}
+	return GlobalType{ValType: vt, Mutable: mut == 1}, nil
+}
+
+func (r *reader) readTableType() (TableType, error) {
+	elem, err := r.readByte()
+	if err != nil {
+		return TableType{}, err
+	}
+	if elem != 0x70 {
+		return TableType{}, newError("malformed_section", fmt.Sprintf("invalid element type 0x%02x", elem))
+	}
+	limits, err := r.readLimits()
+	return TableType{ElemType: elem, Limits: limits}, err
 }
 
 func (r *reader) readLimits() (Limits, error) {
@@ -1947,7 +2014,11 @@ func decodeModule(wasm []byte, cfg Config) (*Module, error) {
 		sr := &reader{data: secBytes}
 		switch secId {
 		case 0: // custom section
-			// custom sections are skipped in MVP execution
+			// Only the name is checked; the content is free.
+			if _, err := sr.readString(); err != nil {
+				return nil, newError("malformed_section", "malformed custom section name")
+			}
+			continue
 		case 1: // type section
 			count, err := sr.readU32()
 			if err != nil {
@@ -1993,15 +2064,11 @@ func decodeModule(wasm []byte, cfg Config) (*Module, error) {
 				return nil, newError("malformed_section", "malformed table count")
 			}
 			for i := uint32(0); i < count; i++ {
-				elemType, err := sr.readByte()
-				if err != nil {
-					return nil, newError("malformed_section", "error reading table elem type")
-				}
-				limits, err := sr.readLimits()
+				table, err := sr.readTableType()
 				if err != nil {
 					return nil, err
 				}
-				mod.Tables = append(mod.Tables, TableType{ElemType: elemType, Limits: limits})
+				mod.Tables = append(mod.Tables, table)
 			}
 		case 5: // memory section
 			count, err := sr.readU32()
@@ -2021,20 +2088,16 @@ func decodeModule(wasm []byte, cfg Config) (*Module, error) {
 				return nil, newError("malformed_section", "malformed global section count")
 			}
 			for i := uint32(0); i < count; i++ {
-				vt, err := sr.readByte()
+				gt, err := sr.readGlobalType()
 				if err != nil {
-					return nil, newError("malformed_section", "malformed global type")
-				}
-				mut, err := sr.readByte()
-				if err != nil {
-					return nil, newError("malformed_section", "malformed global mutability")
+					return nil, err
 				}
 				expr, err := decodeExpr(sr)
 				if err != nil {
 					return nil, err
 				}
 				mod.Globals = append(mod.Globals, GlobalDecl{
-					Type: GlobalType{ValType: ValType(vt), Mutable: mut == 1},
+					Type: gt,
 					Init: expr,
 				})
 			}
@@ -2049,7 +2112,7 @@ func decodeModule(wasm []byte, cfg Config) (*Module, error) {
 					return nil, err
 				}
 				kind, err := sr.readByte()
-				if err != nil {
+				if err != nil || kind > byte(ImportKindGlobal) {
 					return nil, newError("malformed_section", "malformed export kind")
 				}
 				idx, err := sr.readU32()
@@ -2151,6 +2214,9 @@ func decodeModule(wasm []byte, cfg Config) (*Module, error) {
 		default:
 			return nil, newError("malformed_section", fmt.Sprintf("unknown section id %d", secId))
 		}
+		if sr.remaining() > 0 {
+			return nil, newError("malformed_section", fmt.Sprintf("section %d is longer than its content", secId))
+		}
 	}
 
 	return mod, nil
@@ -2170,11 +2236,10 @@ func decodeFuncType(r *reader) (FuncType, error) {
 	}
 	params := make([]ValType, paramCount)
 	for i := uint32(0); i < paramCount; i++ {
-		vt, err := r.readByte()
+		params[i], err = r.readValType()
 		if err != nil {
 			return FuncType{}, newError("malformed_section", "malformed param type")
 		}
-		params[i] = ValType(vt)
 	}
 	resCount, err := r.readU32()
 	if err != nil {
@@ -2185,11 +2250,10 @@ func decodeFuncType(r *reader) (FuncType, error) {
 	}
 	results := make([]ValType, resCount)
 	for i := uint32(0); i < resCount; i++ {
-		vt, err := r.readByte()
+		results[i], err = r.readValType()
 		if err != nil {
 			return FuncType{}, newError("malformed_section", "malformed return type")
 		}
-		results[i] = ValType(vt)
 	}
 	return FuncType{Params: params, Results: results}, nil
 }
@@ -2217,15 +2281,10 @@ func decodeImport(r *reader) (Import, error) {
 		}
 		desc.TypeIdx = typeIdx
 	case ImportKindTable:
-		et, err := r.readByte()
-		if err != nil {
-			return Import{}, newError("malformed_section", "malformed table elem type in import")
-		}
-		lim, err := r.readLimits()
+		desc.Table, err = r.readTableType()
 		if err != nil {
 			return Import{}, err
 		}
-		desc.Table = TableType{ElemType: et, Limits: lim}
 	case ImportKindMem:
 		lim, err := r.readLimits()
 		if err != nil {
@@ -2233,15 +2292,10 @@ func decodeImport(r *reader) (Import, error) {
 		}
 		desc.Mem = MemType{Limits: lim}
 	case ImportKindGlobal:
-		vt, err := r.readByte()
+		desc.Global, err = r.readGlobalType()
 		if err != nil {
-			return Import{}, newError("malformed_section", "malformed global type in import")
+			return Import{}, err
 		}
-		mut, err := r.readByte()
-		if err != nil {
-			return Import{}, newError("malformed_section", "malformed global mutability in import")
-		}
-		desc.Global = GlobalType{ValType: ValType(vt), Mutable: mut == 1}
 	default:
 		return Import{}, newError("malformed_section", fmt.Sprintf("unknown import kind %d", kind))
 	}
@@ -2284,12 +2338,12 @@ func decodeFunctionBody(bytes []byte) (FunctionBody, error) {
 		if totalLocals > maxLocals {
 			return FunctionBody{}, newError("limit_exceeded", fmt.Sprintf("function declares more than %d locals", maxLocals))
 		}
-		vt, err := r.readByte()
+		vt, err := r.readValType()
 		if err != nil {
 			return FunctionBody{}, newError("malformed_section", "malformed local type")
 		}
 		for j := uint32(0); j < n; j++ {
-			locals = append(locals, ValType(vt))
+			locals = append(locals, vt)
 		}
 	}
 
@@ -2316,15 +2370,12 @@ func decodeInstruction(r *reader) (Instr, error) {
 	in := Instr{Op: op}
 	switch op {
 	case 0x02, 0x03, 0x04: // block, loop, if
-		bt, err := r.readI32()
-		if err != nil {
-			return Instr{}, newError("malformed_section", "malformed block type")
-		}
-		// 0x40 (empty) and the value types 0x7F..0x7C decode as negative signed LEB values.
-		if bt < -4 && bt != blockTypeEmpty {
+		bt, err := r.readByte()
+		if err != nil || bt != 0x40 && !isValType(ValType(bt)) {
 			return Instr{}, newError("malformed_section", "invalid block type")
 		}
-		in.BlockType = int64(bt)
+		// 0x40 (empty) and the value types 0x7F..0x7C are negative signed LEB values.
+		in.BlockType = int64(bt) - 0x80
 	case 0x0C, 0x0D: // br, br_if
 		depth, err := r.readU32()
 		if err != nil {
@@ -2461,28 +2512,4 @@ func linkControlFlow(instrs []Instr) {
 			}
 		}
 	}
-}
-
-// Module validator
-func validateModule(m *Module) error {
-	if len(m.Memories) > 1 {
-		return newError("validation_failed", "multiple memories not allowed in MVP")
-	}
-	if len(m.Tables) > 1 {
-		return newError("validation_failed", "multiple tables not allowed in MVP")
-	}
-	for _, mem := range m.Memories {
-		if mem.Limits.Max != nil && *mem.Limits.Max < mem.Limits.Min {
-			return newError("validation_failed", "memory min > max")
-		}
-	}
-	for _, tbl := range m.Tables {
-		if tbl.Limits.Max != nil && *tbl.Limits.Max < tbl.Limits.Min {
-			return newError("validation_failed", "table min > max")
-		}
-	}
-	if len(m.Funcs) != len(m.Bodies) {
-		return newError("validation_failed", "func and code section counts mismatch")
-	}
-	return nil
 }

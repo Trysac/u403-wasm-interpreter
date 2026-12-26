@@ -261,40 +261,35 @@ func TestSelectLocalTeeAndGlobals(t *testing.T) {
 	}
 }
 
-func TestGlobalInitFromGlobalGet(t *testing.T) {
-	// A global initialised from an earlier global via global.get.
-	wasm := wasmModule{
-		types: [][]byte{funcType(nil, []byte{tI32})},
-		funcs: []uint32{0},
-		globals: [][]byte{
-			cat([]byte{tI32, 0x00}, i32c(7), end),
-			cat([]byte{tI32, 0x00}, gget(0), end),
-		},
-		exports: [][]byte{exportFunc("f", 0)},
-		codes:   [][]byte{body(nil, gget(1), end)},
-	}.bytes()
-	inst := instantiate(t, wasm, wasminterpreter.DefaultConfig(), nil)
-	if res := mustCall(t, inst, "f"); res[0].I32 != 7 {
-		t.Fatalf("expected 7, got %v", res)
+func TestConstExprErrors(t *testing.T) {
+	cases := map[string][][]byte{
+		"type mismatch":       {cat([]byte{tI32, 0x00}, i64c(1), end)},
+		"unsupported op":      {cat([]byte{tI32, 0x00}, i32c(1), i32c(2), op(0x6A), end)},
+		"global out of range": {cat([]byte{tI32, 0x00}, gget(5), end)},
+		// WebAssembly 1.0 only lets a constant read imported globals.
+		"global of the module": {cat([]byte{tI32, 0x00}, i32c(7), end), cat([]byte{tI32, 0x00}, gget(0), end)},
 	}
-}
-
-func TestInstantiateConstExprErrors(t *testing.T) {
-	cases := map[string][]byte{
-		"type mismatch":       cat([]byte{tI32, 0x00}, i64c(1), end),
-		"unsupported op":      cat([]byte{tI32, 0x00}, i32c(1), i32c(2), op(0x6A), end),
-		"global out of range": cat([]byte{tI32, 0x00}, gget(5), end),
-	}
-	for label, g := range cases {
+	for label, globals := range cases {
 		t.Run(label, func(t *testing.T) {
-			mod, err := wasminterpreter.Compile(wasmModule{globals: [][]byte{g}}.bytes(), wasminterpreter.DefaultConfig())
-			if err != nil {
-				t.Fatalf("compile failed: %v", err)
-			}
-			if _, err := wasminterpreter.Instantiate(mod, nil); errCode(err) != "validation_failed" {
+			_, err := wasminterpreter.Compile(wasmModule{globals: globals}.bytes(), wasminterpreter.DefaultConfig())
+			if errCode(err) != "validation_failed" {
 				t.Fatalf("expected validation_failed, got %v", err)
 			}
 		})
+	}
+}
+
+func TestExportedGlobal(t *testing.T) {
+	wasm := wasmModule{
+		globals: [][]byte{cat([]byte{tI64, 0x00}, i64c(42), end)},
+		exports: [][]byte{cat(name("g"), []byte{0x03, 0x00})},
+	}.bytes()
+	inst := instantiate(t, wasm, wasminterpreter.DefaultConfig(), nil)
+	if v, err := inst.Global("g"); err != nil || v != wasminterpreter.I64(42) {
+		t.Fatalf("Global = %v, %v", v, err)
+	}
+	if _, err := inst.Global("missing"); errCode(err) != "export_not_found" {
+		t.Fatalf("expected export_not_found, got %v", err)
 	}
 }
 
@@ -396,9 +391,8 @@ func TestCallIndirectWithoutTable(t *testing.T) {
 		exports: [][]byte{exportFunc("f", 0)},
 		codes:   [][]byte{body(nil, i32c(0), callInd(0), end)},
 	}.bytes()
-	inst := instantiate(t, wasm, wasminterpreter.DefaultConfig(), nil)
-	if _, err := inst.Call("f"); errCode(err) != "undefined_element" {
-		t.Fatalf("expected undefined_element, got %v", err)
+	if _, err := wasminterpreter.Compile(wasm, wasminterpreter.DefaultConfig()); errCode(err) != "validation_failed" {
+		t.Fatalf("expected validation_failed, got %v", err)
 	}
 }
 

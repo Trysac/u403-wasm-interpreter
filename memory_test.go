@@ -73,9 +73,9 @@ func TestMemoryOutOfBounds(t *testing.T) {
 		})
 	}
 	t.Run("no memory", func(t *testing.T) {
-		inst := instantiate(t, singleFunc(nil, nil, nil, false, i32c(0), mem(0x28, 2, 0), op(0x1A), end), wasminterpreter.DefaultConfig(), nil)
-		if _, err := inst.Call("f"); errCode(err) != "out_of_bounds_memory" {
-			t.Fatalf("expected out_of_bounds_memory, got %v", err)
+		wasm := singleFunc(nil, nil, nil, false, i32c(0), mem(0x28, 2, 0), op(0x1A), end)
+		if _, err := wasminterpreter.Compile(wasm, wasminterpreter.DefaultConfig()); errCode(err) != "validation_failed" {
+			t.Fatalf("expected validation_failed, got %v", err)
 		}
 	})
 }

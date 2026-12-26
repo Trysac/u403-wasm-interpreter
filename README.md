@@ -25,15 +25,22 @@ func main() {
 ## Public API
 
 - `type Config`: Contains `MaxMemoryPages`, `MaxStackDepth`, `MaxCallDepth`, `MaxModuleBytes`, and `Fuel`.
-- `func Compile(wasm []byte, cfg Config) (*Module, error)`: Decodes and validates Wasm modules.
+- `func Compile(wasm []byte, cfg Config) (*Module, error)`: Decodes and validates Wasm modules by the rules of WebAssembly 1.0.
 - `func Instantiate(mod *Module, imports map[string]map[string]HostFunc) (*Instance, error)`: Links and prepares for execution.
 - `func (inst *Instance) Call(funcName string, args ...Value) ([]Value, error)`: Executes an exported function.
+- `func (inst *Instance) Global(name string) (Value, error)`: Returns the value of an exported global.
 - `func (inst *Instance) Memory() []byte`: Returns the linear memory buffer.
 - `func (inst *Instance) RemainingFuel() uint64`: Returns remaining execution cycles.
 
 ### Errors and Limits
 - Errors use a `Code` string: `invalid_magic`, `invalid_version`, `malformed_section`, `validation_failed`, `limit_exceeded`, `export_not_found`, and trap codes like `integer_overflow` or `out_of_fuel`.
 - Default `MaxModuleBytes` is 16 MiB, `MaxMemoryPages` is 256, `MaxStackDepth` is 65536, and `MaxCallDepth` is 1024.
+
+### Conformance
+
+The official WebAssembly 1.0 suite passes in 18,759 of 18,907 commands (measured on 2026-12-26). The rest need
+imported tables, memories or globals, which are **not supported**: imports can only be host functions, and
+their signature is not checked when linking. See [docs/TESTING.md](docs/TESTING.md).
 
 ## Why not Wazero?
 
